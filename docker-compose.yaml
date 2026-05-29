@@ -1,0 +1,145 @@
+version: "3.8"
+
+services:
+  nats:
+    image: nats:2.10-alpine
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    command: "-js"
+
+  postgresql:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: temporal
+      POSTGRES_DB: temporal
+    volumes:
+      - postgresql-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3-alpine
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    environment:
+      CLICKHOUSE_DB: chatbot
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: "clickhouse"
+    volumes:
+      - ./configs/clickhouse-init.sql:/docker-entrypoint-initdb.d/init.sql
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "default", "--password", "clickhouse", "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  temporal:
+    image: temporalio/auto-setup:1.24.2
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal
+      - POSTGRES_SEEDS=postgresql
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development-sql.yaml
+    volumes:
+      - ./configs/temporal/development-sql.yaml:/etc/temporal/config/dynamicconfig/development-sql.yaml
+    restart: on-failure
+
+  temporal-ui:
+    image: temporalio/ui:2.28.0
+    ports:
+      - "8080:8080"
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:5173
+    depends_on:
+      - temporal
+
+  centrifugo:
+    image: centrifugo/centrifugo:v5
+    ports:
+      - "8001:8000"
+    volumes:
+      - ./configs/centrifugo.json:/centrifugo/config.json
+    command: centrifugo -c /centrifugo/config.json
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+
+  chatbot-service:
+    build:
+      context: .
+      dockerfile: cmd/chatbot-service/Dockerfile
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      TEMPORAL_ADDRESS: "temporal:7233"
+      CENTRIFUGO_TOKEN_HMAC_SECRET: "jwtsecret"
+      CLICKHOUSE_DSN: "clickhouse://default:clickhouse@clickhouse:9000/chatbot"
+    depends_on:
+      temporal:
+        condition: service_started
+    restart: on-failure
+
+  worker:
+    build:
+      context: .
+      dockerfile: cmd/worker/Dockerfile
+    environment:
+      TEMPORAL_ADDRESS: "temporal:7233"
+      NATS_URL: "nats://nats:4222"
+      GEMINI_API_KEY: ""
+      GEMINI_MODEL: "gemini-2.5-flash"
+
+    depends_on:
+      - temporal
+      - nats
+    restart: on-failure
+
+  # Single-instance mode (SHARD_ID không set → nhận tất cả 8 shard).
+  # Để scale ngang: chạy 8 instance, mỗi instance set SHARD_ID=0..7.
+  # Mỗi chat_id luôn hash về cùng shard → thứ tự token đảm bảo.
+  worker-sync-chat:
+    build:
+      context: .
+      dockerfile: cmd/worker-sync-chat/Dockerfile
+    environment:
+      NATS_URL: "nats://nats:4222"
+      CENTRIFUGO_API_URL: "http://centrifugo:8000/api"
+      CENTRIFUGO_API_KEY: "apikey"
+      CLICKHOUSE_DSN: "clickhouse://default:clickhouse@clickhouse:9000/chatbot"
+      # SHARD_ID: "0"   ← bỏ comment và duplicate service này khi cần scale
+    depends_on:
+      nats:
+        condition: service_started
+      centrifugo:
+        condition: service_started
+      clickhouse:
+        condition: service_healthy
+    restart: on-failure
+
+  ui:
+    build: ./ui
+    ports:
+      - "5173:80"
+    depends_on:
+      - chatbot-service
+      - centrifugo
+
+volumes:
+  postgresql-data:
+  clickhouse-data:

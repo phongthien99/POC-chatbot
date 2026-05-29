@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: worker-sync-chat
+spec:
+  # replicas phải bằng shardCount (= 8 trong code).
+  # Pod-0..Pod-7 → hostname "worker-sync-chat-0".."worker-sync-chat-7"
+  # → resolveShardID() tự đọc số cuối → subscribe đúng shard.
+  replicas: 8
+  serviceName: worker-sync-chat-headless
+  selector:
+    matchLabels:
+      app: worker-sync-chat
+  template:
+    metadata:
+      labels:
+        app: worker-sync-chat
+    spec:
+      containers:
+        - name: worker-sync-chat
+          image: worker-sync-chat:latest
+          env:
+            - name: NATS_URL
+              value: "nats://nats:4222"
+            - name: CENTRIFUGO_API_URL
+              value: "http://centrifugo:8000/api"
+            - name: CENTRIFUGO_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: chatbot-secrets
+                  key: centrifugo-api-key
+            - name: CLICKHOUSE_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: chatbot-secrets
+                  key: clickhouse-dsn
+            # SHARD_ID không set → resolveShardID() tự đọc từ hostname pod.
+            # Không cần override ở đây.
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+---
+# Headless service — StatefulSet cần service này để K8s gán DNS ổn định.
+# worker-sync-chat-0.worker-sync-chat-headless.default.svc.cluster.local
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker-sync-chat-headless
+spec:
+  clusterIP: None
+  selector:
+    app: worker-sync-chat
