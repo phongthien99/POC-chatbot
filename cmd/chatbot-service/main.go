@@ -40,9 +40,11 @@ func main() {
 	r.Use(cors())
 	r.POST("/api/chats", createChat)
 	r.POST("/api/chats/:id/messages", sendMessage)
+	r.DELETE("/api/chats/:id", deleteChat)
 	r.GET("/api/chats", listChats)
 	r.GET("/api/sessions", listChats) // alias: lấy danh sách chat theo session_id
 	r.GET("/api/chats/:id/messages", getChatMessages)
+	r.GET("/api/chats/:id/status", getChatStatus)
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -55,7 +57,7 @@ func main() {
 func cors() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Access-Control-Allow-Origin", "*")
-		c.Header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+		c.Header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
 		c.Header("Access-Control-Allow-Headers", "Content-Type")
 		if c.Request.Method == "OPTIONS" {
 			c.AbortWithStatus(204)
@@ -134,6 +136,7 @@ func createChat(c *gin.Context) {
 	)
 
 	messages := []types.Message{{Role: "user", Content: req.Message}}
+	workflowStartedAt := time.Now().UnixNano()
 	if err := startWorkflow(context.Background(), chatID, req.SessionID, messages); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -146,10 +149,11 @@ func createChat(c *gin.Context) {
 	}
 
 	c.JSON(200, gin.H{
-		"chat_id":          chatID,
-		"session_id":       req.SessionID,
-		"channel":          "chat:" + chatID,
-		"centrifugo_token": tokenStr,
+		"chat_id":              chatID,
+		"session_id":           req.SessionID,
+		"channel":              "chat:" + chatID,
+		"centrifugo_token":     tokenStr,
+		"workflow_started_at":  workflowStartedAt,
 	})
 }
 
@@ -179,12 +183,13 @@ func sendMessage(c *gin.Context) {
 	)
 
 	messages := append(history, types.Message{Role: "user", Content: req.Message})
+	workflowStartedAt := time.Now().UnixNano()
 	if err := startWorkflow(context.Background(), chatID, sessionID, messages); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
 
-	c.JSON(200, gin.H{"status": "ok"})
+	c.JSON(200, gin.H{"status": "ok", "workflow_started_at": workflowStartedAt})
 }
 
 func fetchHistoryWithSession(ctx context.Context, chatID string) ([]types.Message, string, error) {
@@ -253,6 +258,19 @@ type chatMessage struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+func deleteChat(c *gin.Context) {
+	chatID := c.Param("id")
+	_, err := db.ExecContext(c.Request.Context(),
+		"ALTER TABLE chatbot.chat_messages DELETE WHERE chat_id = ?",
+		chatID,
+	)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"status": "deleted"})
+}
+
 func getChatMessages(c *gin.Context) {
 	rows, err := db.QueryContext(c.Request.Context(), `
 		SELECT role, content, created_at
@@ -274,6 +292,38 @@ func getChatMessages(c *gin.Context) {
 		}
 	}
 	c.JSON(200, gin.H{"messages": msgs})
+}
+
+// getChatStatus checks whether the assistant response for the latest user
+// message is still being generated. Since worker-sync-chat only writes the
+// assistant message to ClickHouse on the "done" event, the last persisted
+// message being "user" is a reliable signal that the workflow is running.
+func getChatStatus(c *gin.Context) {
+	chatID := c.Param("id")
+
+	var lastRole string
+	err := db.QueryRowContext(c.Request.Context(),
+		"SELECT role FROM chatbot.chat_messages WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1",
+		chatID,
+	).Scan(&lastRole)
+
+	if err != nil || lastRole == "assistant" {
+		c.JSON(200, gin.H{"running": false})
+		return
+	}
+
+	// Last message is "user" — assistant hasn't been persisted yet → workflow running.
+	tok, err := centrifugoToken(chatID)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "token sign"})
+		return
+	}
+
+	c.JSON(200, gin.H{
+		"running":          true,
+		"channel":          "chat:" + chatID,
+		"centrifugo_token": tok,
+	})
 }
 
 func dialTemporal() (client.Client, error) {
@@ -305,6 +355,9 @@ func openClickHouse() (*sql.DB, error) {
 			db.Close()
 			lastErr = pingErr
 		} else {
+			db.SetMaxOpenConns(20)
+			db.SetMaxIdleConns(10)
+			db.SetConnMaxLifetime(30 * time.Minute)
 			return db, nil
 		}
 		log.Printf("clickhouse not ready, retrying (%d/20): %v", i+1, lastErr)

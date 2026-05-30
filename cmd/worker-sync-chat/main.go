@@ -20,12 +20,27 @@ import (
 	"github.com/poc/chatbot/internal/types"
 )
 
+var centrifugoHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		MaxIdleConnsPerHost: 32,
+	},
+	Timeout: 5 * time.Second,
+}
+
 func main() {
 	nc, err := connectNATS()
 	if err != nil {
 		log.Fatalf("nats: %v", err)
 	}
 	defer nc.Close()
+
+	js, err := nc.JetStream()
+	if err != nil {
+		log.Fatalf("jetstream context: %v", err)
+	}
+	if err := ensureStream(js); err != nil {
+		log.Fatalf("ensure stream: %v", err)
+	}
 
 	db, err := connectClickHouse()
 	if err != nil {
@@ -39,10 +54,15 @@ func main() {
 	if shardID != "" {
 		subject = fmt.Sprintf("chat.tokens.%s.>", shardID)
 	}
-	log.Printf("subscribing to subject: %s", subject)
+
+	// Durable consumer name — duy nhất theo shard để resume đúng cursor sau restart.
+	consumerName := "sync-catchall"
+	if shardID != "" {
+		consumerName = "sync-shard-" + shardID
+	}
+	log.Printf("subscribing subject=%s consumer=%s", subject, consumerName)
 
 	var mu sync.Mutex
-
 	type buffered struct {
 		buf       *bytes.Buffer
 		sessionID string
@@ -50,35 +70,48 @@ func main() {
 	}
 	sessions := make(map[string]*buffered)
 
-	// Plain Subscribe — không cần QueueSubscribe vì routing đã deterministic theo shard.
-	// Mỗi chat_id luôn map vào cùng một shard subject → cùng một instance nhận.
-	_, err = nc.Subscribe(subject, func(msg *nats.Msg) {
+	handler := func(msg *nats.Msg) {
 		receivedAt := time.Now().UnixNano()
 
 		var event types.TokenEvent
 		if err := json.Unmarshal(msg.Data, &event); err != nil {
-			log.Printf("unmarshal: %v", err)
+			log.Printf("unmarshal error, terminating message: %v", err)
+			// Term() báo NATS không redeliver — tránh poison pill vòng lặp vô tận.
+			_ = msg.Term()
 			return
 		}
 
-		// đo latency NATS publish → consumer nhận
 		if event.PublishedAt > 0 {
 			latencyMs := float64(receivedAt-event.PublishedAt) / 1e6
 			log.Printf("nats_latency chat=%s seq=%d %.2fms", event.ChatID, event.Seq, latencyMs)
 		}
 
+		event.NatsReceivedAt = receivedAt
+		event.CentrifugoPublishedAt = time.Now().UnixNano()
 		publishToCentrifugo("chat:"+event.ChatID, event)
 
 		mu.Lock()
 		defer mu.Unlock()
 
 		if event.Done {
-			if b, ok := sessions[event.ChatID]; ok {
-				content := b.buf.String()
-				sessionID := b.sessionID
-				delete(sessions, event.ChatID)
-				go persistAssistantMessage(db, event.ChatID, sessionID, content)
+			b, ok := sessions[event.ChatID]
+			if !ok || b.buf.Len() == 0 {
+				// Buffer trống: có thể là replay sau crash khi tất cả token đã ACK
+				// nhưng done chưa kịp ACK. Log để theo dõi nhưng không block.
+				log.Printf("warn: done event with no buffer chat=%s — possible replay, skipping persist", event.ChatID)
+				_ = msg.Ack()
+				return
 			}
+			content := b.buf.String()
+			sessionID := b.sessionID
+			delete(sessions, event.ChatID)
+
+			// Ghi ClickHouse đồng bộ với retry trước khi ACK.
+			// Nếu tất cả retry thất bại, vẫn ACK để tránh loop — log để alert.
+			if err := persistWithRetry(db, event.ChatID, sessionID, content); err != nil {
+				log.Printf("CRITICAL: clickhouse persist failed after retries chat=%s: %v", event.ChatID, err)
+			}
+			_ = msg.Ack()
 			return
 		}
 
@@ -87,30 +120,78 @@ func main() {
 		}
 		b := sessions[event.ChatID]
 
-		// phát hiện đảo thứ tự token
 		if event.Seq > 0 && event.Seq != b.lastSeq+1 {
 			log.Printf("ORDER VIOLATION chat=%s: expected seq %d, got %d",
 				event.ChatID, b.lastSeq+1, event.Seq)
 		}
 		b.lastSeq = event.Seq
 		b.buf.WriteString(event.Token)
-	})
+
+		// ACK sau khi đã deliver lên Centrifugo và cập nhật buffer.
+		// Nếu crash xảy ra trước dòng này, NATS sẽ redeliver token đó sau khi restart.
+		_ = msg.Ack()
+	}
+
+	// Durable push consumer với explicit ACK.
+	// - Durable(consumerName): consumer tồn tại trên NATS server sau khi client disconnect.
+	//   Khi restart, client bind lại consumer này và resume từ sequence chưa ACK.
+	// - AckExplicit: NATS giữ message cho đến khi nhận msg.Ack() / msg.Nak() / msg.Term().
+	// - AckWait(30s): nếu không nhận ACK trong 30s, NATS redeliver.
+	// - MaxDeliver(5): sau 5 lần redeliver thất bại, message bị drop (tránh poison pill).
+	// - DeliverNew: consumer mới chỉ nhận message từ thời điểm tạo trở đi.
+	//   Consumer đã tồn tại (restart) tự động resume từ cursor cuối cùng — DeliverNew bị bỏ qua.
+	_, err = js.Subscribe(
+		subject,
+		handler,
+		nats.Durable(consumerName),
+		nats.AckExplicit(),
+		nats.AckWait(30*time.Second),
+		nats.MaxDeliver(5),
+		nats.DeliverNew(),
+		nats.BindStream("CHAT_TOKENS"),
+	)
 	if err != nil {
-		log.Fatalf("nats subscribe: %v", err)
+		log.Fatalf("jetstream subscribe: %v", err)
 	}
 
 	log.Println("worker-sync-chat started, waiting for messages...")
 	select {}
 }
 
-func persistAssistantMessage(db *sql.DB, chatID, sessionID, content string) {
-	_, err := db.ExecContext(context.Background(),
-		"INSERT INTO chatbot.chat_messages (chat_id, message_id, session_id, role, content, created_at) VALUES (?, ?, ?, 'assistant', ?, ?)",
-		chatID, uuid.New().String(), sessionID, content, time.Now(),
-	)
-	if err != nil {
-		log.Printf("clickhouse insert: %v", err)
+func ensureStream(js nats.JetStreamContext) error {
+	cfg := &nats.StreamConfig{
+		Name:     "CHAT_TOKENS",
+		Subjects: []string{"chat.tokens.>"},
+		MaxAge:   24 * time.Hour,
+		Storage:  nats.FileStorage,
+		Replicas: 1,
 	}
+	_, err := js.AddStream(cfg)
+	if err == nil {
+		return nil
+	}
+	if _, infoErr := js.StreamInfo("CHAT_TOKENS"); infoErr == nil {
+		return nil
+	}
+	return fmt.Errorf("add stream: %w", err)
+}
+
+func persistWithRetry(db *sql.DB, chatID, sessionID, content string) error {
+	const maxAttempts = 3
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		_, err := db.ExecContext(context.Background(),
+			"INSERT INTO chatbot.chat_messages (chat_id, message_id, session_id, role, content, created_at) VALUES (?, ?, ?, 'assistant', ?, ?)",
+			chatID, uuid.New().String(), sessionID, content, time.Now(),
+		)
+		if err == nil {
+			return nil
+		}
+		log.Printf("clickhouse insert attempt %d/%d chat=%s: %v", attempt, maxAttempts, chatID, err)
+		if attempt < maxAttempts {
+			time.Sleep(time.Duration(attempt*2) * time.Second)
+		}
+	}
+	return fmt.Errorf("all %d attempts failed", maxAttempts)
 }
 
 func publishToCentrifugo(channel string, data interface{}) {
@@ -131,7 +212,7 @@ func publishToCentrifugo(channel string, data interface{}) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-Key", os.Getenv("CENTRIFUGO_API_KEY"))
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := centrifugoHTTPClient.Do(req)
 	if err != nil {
 		log.Printf("centrifugo publish: %v", err)
 		return

@@ -26,5 +26,8 @@ func ChatWorkflow(ctx workflow.Context, input ChatInput) error {
 			MaximumAttempts: 1,
 		},
 	})
-	return workflow.ExecuteActivity(ctx, llm.StreamLLMActivity, input.ChatID, input.SessionID, input.Messages).Get(ctx, nil)
+	// nil pointer để tham chiếu method — Temporal dùng reflection lấy tên hàm,
+	// không gọi thật trên con trỏ này.
+	var act *llm.Activity
+	return workflow.ExecuteActivity(ctx, act.StreamLLMActivity, input.ChatID, input.SessionID, input.Messages).Get(ctx, nil)
 }

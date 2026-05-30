@@ -18,7 +18,11 @@ import (
 	"github.com/poc/chatbot/internal/types"
 )
 
-const shardCount = 8
+const (
+	shardCount     = 8
+	StreamName     = "CHAT_TOKENS"
+	StreamSubjects = "chat.tokens.>"
+)
 
 // chatShard maps a chatID to a fixed shard [0, shardCount) using FNV-32a.
 // Tất cả token của cùng một chat luôn đi vào cùng một NATS subject,
@@ -27,6 +31,28 @@ func chatShard(chatID string) uint32 {
 	h := fnv.New32a()
 	h.Write([]byte(chatID))
 	return h.Sum32() % shardCount
+}
+
+// EnsureStream tạo JetStream stream nếu chưa tồn tại, idempotent.
+// Gọi ở cả publisher (worker) và consumer (worker-sync-chat) để đảm bảo
+// stream luôn tồn tại bất kể thứ tự khởi động.
+func EnsureStream(js nats.JetStreamContext) error {
+	cfg := &nats.StreamConfig{
+		Name:     StreamName,
+		Subjects: []string{StreamSubjects},
+		MaxAge:   24 * time.Hour, // replay window: 24 giờ
+		Storage:  nats.FileStorage,
+		Replicas: 1, // tăng lên 3 khi dùng NATS cluster
+	}
+	_, err := js.AddStream(cfg)
+	if err == nil {
+		return nil
+	}
+	// Stream đã tồn tại — kiểm tra bằng cách lấy info.
+	if _, infoErr := js.StreamInfo(StreamName); infoErr == nil {
+		return nil
+	}
+	return fmt.Errorf("add stream: %w", err)
 }
 
 var (
@@ -45,22 +71,46 @@ func getGeminiClient(ctx context.Context) (*genai.Client, error) {
 	return geminiClient, nil
 }
 
-func StreamLLMActivity(ctx context.Context, chatID, sessionID string, messages []types.Message) error {
+// Activity giữ JetStream context được inject từ worker/main.go.
+// Tránh tạo NATS connection mới cho mỗi activity call.
+type Activity struct {
+	JS nats.JetStreamContext
+}
+
+func (a *Activity) StreamLLMActivity(ctx context.Context, chatID, sessionID string, messages []types.Message) error {
+	activityStartedAt := time.Now().UnixNano() // unix ns khi activity bắt đầu
 	logger := activity.GetLogger(ctx)
 
-	if len(messages) == 0 {
-		return fmt.Errorf("messages cannot be empty")
+	subject := fmt.Sprintf("chat.tokens.%d.%s", chatShard(chatID), chatID)
+	seq := 0
+
+	publish := func(event types.TokenEvent) {
+		data, _ := json.Marshal(event)
+		if _, err := a.JS.Publish(subject, data); err != nil {
+			logger.Error("nats jetstream publish error", "error", err)
+		}
 	}
 
-	nc, err := nats.Connect(os.Getenv("NATS_URL"))
-	if err != nil {
-		return fmt.Errorf("nats connect: %w", err)
+	publishError := func(err error) {
+		seq++
+		publish(types.TokenEvent{
+			ChatID: chatID, SessionID: sessionID,
+			Seq: seq, PublishedAt: time.Now().UnixNano(),
+			Done: true, Error: err.Error(),
+		})
 	}
-	defer nc.Close()
+
+	if len(messages) == 0 {
+		err := fmt.Errorf("messages cannot be empty")
+		publishError(err)
+		return err
+	}
 
 	client, err := getGeminiClient(ctx)
 	if err != nil {
-		return fmt.Errorf("gemini client: %w", err)
+		wrappedErr := fmt.Errorf("gemini client: %w", err)
+		publishError(wrappedErr)
+		return wrappedErr
 	}
 
 	modelName := os.Getenv("GEMINI_MODEL")
@@ -85,9 +135,7 @@ func StreamLLMActivity(ctx context.Context, chatID, sessionID string, messages [
 	cs.History = history
 
 	currentMsg := messages[len(messages)-1].Content
-	subject := fmt.Sprintf("chat.tokens.%d.%s", chatShard(chatID), chatID)
 
-	seq := 0
 	iter := cs.SendMessageStream(ctx, genai.Text(currentMsg))
 	for {
 		activity.RecordHeartbeat(ctx, "streaming")
@@ -98,9 +146,11 @@ func StreamLLMActivity(ctx context.Context, chatID, sessionID string, messages [
 		}
 		if err != nil {
 			seq++
-			errEvent := types.TokenEvent{ChatID: chatID, SessionID: sessionID, Seq: seq, PublishedAt: time.Now().UnixNano(), Done: true, Error: err.Error()}
-			data, _ := json.Marshal(errEvent)
-			_ = nc.Publish(subject, data)
+			publish(types.TokenEvent{
+				ChatID: chatID, SessionID: sessionID,
+				Seq: seq, PublishedAt: time.Now().UnixNano(),
+				Done: true, Error: err.Error(),
+			})
 			return fmt.Errorf("stream: %w", err)
 		}
 
@@ -111,22 +161,25 @@ func StreamLLMActivity(ctx context.Context, chatID, sessionID string, messages [
 			for _, part := range cand.Content.Parts {
 				if text, ok := part.(genai.Text); ok {
 					seq++
-					event := types.TokenEvent{ChatID: chatID, SessionID: sessionID, Token: string(text), Seq: seq, PublishedAt: time.Now().UnixNano(), Done: false}
-					data, _ := json.Marshal(event)
-					if err := nc.Publish(subject, data); err != nil {
-						logger.Error("nats publish error", "error", err)
+					evt := types.TokenEvent{
+						ChatID: chatID, SessionID: sessionID,
+						Token: string(text), Seq: seq,
+						PublishedAt: time.Now().UnixNano(),
 					}
+					if seq == 1 {
+						evt.ActivityStartedAt = activityStartedAt
+					}
+					publish(evt)
 				}
 			}
 		}
 	}
 
 	seq++
-	done := types.TokenEvent{ChatID: chatID, SessionID: sessionID, Seq: seq, PublishedAt: time.Now().UnixNano(), Done: true}
-	data, _ := json.Marshal(done)
-	if err := nc.Publish(subject, data); err != nil {
-		logger.Error("nats publish done error", "error", err)
-	}
-
+	publish(types.TokenEvent{
+		ChatID: chatID, SessionID: sessionID,
+		Seq: seq, PublishedAt: time.Now().UnixNano(),
+		Done: true,
+	})
 	return nil
 }

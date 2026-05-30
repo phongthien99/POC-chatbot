@@ -1,0 +1,16 @@
+services:
+  ui:
+    build:
+      context: ./ui
+      target: dev
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./ui/src:/app/src
+      - ./ui/public:/app/public
+      - ./ui/index.html:/app/index.html
+    environment:
+      - VITE_USE_POLLING=true
+    depends_on:
+      - chatbot-service
+      - centrifugo
